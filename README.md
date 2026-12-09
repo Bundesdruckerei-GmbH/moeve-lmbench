@@ -252,7 +252,7 @@ It downloads only tokenizer-related files into `tokenizer/<derived-name>/` and v
 
 LMBench has two layers of cache, both under `CACHE_FOLDER` (default: `cache/`):
 
-- **Model-under-test generation cache** (`cache_v2.sqlite`) — caches responses from the LLM being evaluated.
+- **Model-under-test generation cache** (`cache_v3.sqlite`, falling back to `cache_v2.sqlite` for reads) — caches responses from the LLM being evaluated.
   - `--no-cache` — disable for a run
   - `--clear-cache` — clear before running
 - **Judge LLM cache** — caches calls made by metric judges, always on:

@@ -6,6 +6,7 @@ from lmbench.config.config import TOKENIZER_FOLDER
 from lmbench.models.data_models import LLMMessage, LLMRole
 from lmbench.models.openai import AzureOpenAILLM
 from lmbench.tokenizer.huggingface import HuggingfaceTokenizer
+from lmbench.tokenizer.openai import OpenAITokenizer
 from lmbench.tokenizer.simple import SimpleTokenizer
 
 
@@ -19,6 +20,15 @@ def test_simple_tokenizer():
         s.num_tokens([LLMMessage(role=LLMRole.USER, content="Das ist ein einfacher Test")])
         == (5 * s.WORD_TO_TOKEN_RATIO) + s.TEMPLATE_OVERHEAD
     ), "Token count should match expected value plus template overhead"
+
+
+def test_openai_tokenizer():
+    os.environ["API_KEY"] = "test_api_key"
+    for model in ["gpt-4o", "gpt-5.4-nano", "gpt-6-luna"]:
+        llm = AzureOpenAILLM.from_arg_string(
+            model=model, arg_string="azure_endpoint=test,api_version=test,api_key=API_KEY"
+        )
+        assert OpenAITokenizer(llm=llm).tokenizer.name == "o200k_base", f"{model} should use the o200k_base encoding"
 
 
 def test_huggingface_tokenizer(mocker: MockerFixture):

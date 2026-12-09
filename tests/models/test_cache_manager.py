@@ -68,3 +68,41 @@ def test_thread_safety(db_path: Path):
 
     for i in range(20):
         assert cm.get(f"k{i}") == f"v{i}"
+
+
+def _v2(tmp_path: Path, entries: dict) -> Path:
+    from sqlitedict import SqliteDict
+
+    path = tmp_path / "cache_v2.sqlite"
+    with SqliteDict(str(path), autocommit=True) as db:
+        for key, value in entries.items():
+            db[key] = value
+    return path
+
+
+def test_fallback_is_read_for_missing_keys_and_never_written(tmp_path):
+    v2 = _v2(tmp_path, {"old": "v2 answer", "both": "v2 answer"})
+    cache = CacheManager(tmp_path / "cache_v3.sqlite", threading.Lock(), fallback_path=v2)
+    cache.set("both", {"output": "v3 answer"})
+    cache.set("new", {"output": "v3 only"})
+
+    assert cache.get("old") == "v2 answer"
+    assert cache.get("both") == {"output": "v3 answer"}
+    assert cache.get("new") == {"output": "v3 only"}
+    assert cache.get("none") is None
+    assert CacheManager(v2, threading.Lock()).get("new") is None
+
+
+def test_missing_fallback_file_is_not_created(tmp_path):
+    cache = CacheManager(tmp_path / "cache_v3.sqlite", threading.Lock(), fallback_path=tmp_path / "cache_v2.sqlite")
+    assert cache.get("x") is None
+    assert not (tmp_path / "cache_v2.sqlite").exists()
+
+
+def test_clear_also_clears_the_fallback(tmp_path):
+    v2 = _v2(tmp_path, {"old": "v2 answer"})
+    cache = CacheManager(tmp_path / "cache_v3.sqlite", threading.Lock(), fallback_path=v2)
+    cache.set("new", "x")
+    cache.clear()
+    assert cache.get("old") is None
+    assert cache.get("new") is None

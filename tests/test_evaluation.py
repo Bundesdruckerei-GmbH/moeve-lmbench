@@ -1,3 +1,4 @@
+import json
 import os
 import tempfile
 from unittest.mock import MagicMock, patch
@@ -10,12 +11,24 @@ from lmbench.metrics.match import Match
 from lmbench.models.exceptions import ContextSizeException
 
 
+def _mock_llm(num_predict: int = 100, base_num_predict: int | None = None) -> MagicMock:
+    """A MagicMock LLM with real budgets and no model calls counted yet."""
+    from collections import Counter
+
+    llm = MagicMock()
+    llm.num_predict = num_predict
+    llm.base_num_predict = num_predict if base_num_predict is None else base_num_predict
+    llm.output_budget = MagicMock(return_value=num_predict)
+    llm.finish_reasons = Counter()
+    return llm
+
+
 def test_evaluation():
     # Create a temporary directory
     with tempfile.TemporaryDirectory() as temp_dir:
         # Use patch to mock OUTPUT_FOLDER in the lmbench.evaluation module
         with patch("lmbench.evaluation.OUTPUT_FOLDER", temp_dir):
-            evaluation = EvaluationRunner(llm=MagicMock(), dataset=MagicMock())
+            evaluation = EvaluationRunner(llm=_mock_llm(), dataset=MagicMock())
             evaluation.run([Match], use_metrics_cache=False)
 
             output_file_path = os.path.join(temp_dir, "output.csv")
@@ -36,7 +49,7 @@ def _make_runner(num_shrinkable: int, token_factors: list[float]):
     dataset.llm_input_at_index = MagicMock(return_value=[{"role": "user", "content": "x"}])
     dataset.generation_indices = MagicMock(return_value=[None] * 10)
 
-    llm = MagicMock()
+    llm = _mock_llm()
     llm.check_tokens = MagicMock(side_effect=token_factors)
     llm.invoke = MagicMock(return_value="ok")
 
@@ -99,7 +112,7 @@ def test_compute_generations_context_size_exception_retry():
     dataset.num_shrinkable = 3
     dataset.llm_input_at_index = MagicMock(return_value=[{"role": "user", "content": "x"}])
 
-    llm = MagicMock()
+    llm = _mock_llm()
     llm.check_tokens = MagicMock(return_value=1.0)  # initial fit; exception comes from invoke
     llm.invoke = MagicMock(side_effect=[ContextSizeException(shrink_factor=0.5, message="too big"), "ok"])
 
@@ -156,7 +169,7 @@ def test_run_writes_a_per_item_artifact_and_stamps_output_csv(tmp_path, mocker):
 
     dataset = _stamped_dataset(tmp_path, mocker)
 
-    llm = MagicMock()
+    llm = _mock_llm()
     llm.model = "test-model"
     llm.temperature = 0.0
     llm.check_tokens = MagicMock(return_value=1.0)
@@ -209,7 +222,7 @@ def test_skip_generation_without_selected_indices_uses_cached_order(tmp_path, mo
     skip_generation falls back to the cached order in the file instead of erroring."""
     dataset = _stamped_dataset(tmp_path, mocker)
 
-    llm = MagicMock()
+    llm = _mock_llm()
     llm.model = "test-model"
     llm.temperature = 0.0
 
@@ -227,7 +240,7 @@ def test_skip_generation_count_mismatch_still_raises(tmp_path, mocker):
     """The count guard survives the missing-file fallback: fewer cached rows than selected still fails."""
     dataset = _stamped_dataset(tmp_path, mocker)
 
-    llm = MagicMock()
+    llm = _mock_llm()
     llm.model = "test-model"
 
     with tempfile.TemporaryDirectory() as temp_dir:
@@ -243,7 +256,7 @@ def test_run_without_item_ids_fails(tmp_path, mocker):
     dataset = _stamped_dataset(tmp_path, mocker)
     dataset.dataset = dataset.dataset.drop(columns=[ITEM_ID_COLUMN])
 
-    llm = MagicMock()
+    llm = _mock_llm()
     llm.model = "test-model"
     llm.check_tokens = MagicMock(return_value=1.0)
     llm.cached_invoke = MagicMock(return_value="whatever")
@@ -262,6 +275,26 @@ def test_content_filter_rejection_is_recorded_instead_of_failing_the_run():
     assert runner._compute_generations([0, 1], num_threads=1, use_cache=True) == [CONTENT_FILTERED_OUTPUT, "ok"]
 
 
+def test_prompt_that_cannot_be_shortened_is_recorded_without_calling_the_model():
+    from lmbench.models.exceptions import CONTEXT_EXCEEDED_OUTPUT
+
+    # row 0 needs 1.2 times the context and nothing can be shortened; row 1 fits
+    runner, dataset, llm = _make_runner(num_shrinkable=0, token_factors=[1.2, 1.0])
+    llm.cached_invoke = MagicMock(return_value="ok")
+    assert runner._compute_generations([0, 1], num_threads=1, use_cache=True) == [CONTEXT_EXCEEDED_OUTPUT, "ok"]
+    assert llm.cached_invoke.call_count == 1
+    assert _shrink_factor_calls(dataset) == []
+
+
+def test_context_size_error_of_a_prompt_that_cannot_be_shortened_is_recorded():
+    from lmbench.models.exceptions import CONTEXT_EXCEEDED_OUTPUT
+
+    runner, _, llm = _make_runner(num_shrinkable=0, token_factors=[1.0])
+    llm.invoke = MagicMock(side_effect=ContextSizeException(shrink_factor=0.9, message="too big"))
+    assert runner._compute_generations([0], num_threads=1, use_cache=False) == [CONTEXT_EXCEEDED_OUTPUT]
+    assert llm.invoke.call_count == 1
+
+
 def test_cache_key_suffix_follows_a_generation_index_column():
     """A dataframe dataset that repeats single rows gets one cache entry per repeat; 0 and empty keep the plain key."""
     runner, dataset, llm = _make_runner(num_shrinkable=1, token_factors=[1.0] * 4)
@@ -270,3 +303,80 @@ def test_cache_key_suffix_follows_a_generation_index_column():
     runner._compute_generations([0, 1, 2, 3], num_threads=1, use_cache=True)
     suffixes = [c.kwargs["cache_key_suffix"] for c in llm.cached_invoke.call_args_list]
     assert suffixes == [None, None, "g=1", "g=4"]
+
+
+def test_generations_parquet_round_trips_generation_info(tmp_path):
+    from lmbench.evaluation import generations_frame, outputs_from_generations
+    from lmbench.models.data_models import LLMOutput
+
+    result = [
+        LLMOutput("ok", finish_reason="stop", num_predict=8192, completion_tokens=40),
+        LLMOutput(
+            " ", reasoning_output="r", original_output="<think>r</think>", finish_reason="length", truncated=True
+        ),
+        "filtered",
+    ]
+    path = tmp_path / "generations.parquet"
+    generations_frame(result).to_parquet(path)
+    generations = pd.read_parquet(path)
+    assert generations.columns[0] == "original_output"
+    restored = outputs_from_generations(generations)
+
+    assert restored == ["ok", " ", "filtered"]
+    assert restored[0].num_predict == 8192
+    assert restored[0].completion_tokens == 40
+    assert not restored[0].truncated
+    assert restored[1].truncated
+    assert restored[1].finish_reason == "length"
+    assert restored[1].reasoning_output == "r"
+    assert restored[2].finish_reason is None
+    assert restored[2].num_predict is None
+
+
+def test_legacy_generations_parquet_has_no_generation_info(tmp_path):
+    from lmbench.evaluation import outputs_from_generations
+
+    path = tmp_path / "generations.parquet"
+    pd.DataFrame(["a", ""]).to_parquet(path)
+    assert outputs_from_generations(pd.read_parquet(path)) == ["a", " "]
+
+
+def test_empty_answer_keeps_reasoning_and_generation_info():
+    from lmbench.evaluation import non_empty
+    from lmbench.models.data_models import LLMOutput
+
+    out = non_empty(LLMOutput("", reasoning_output="r", original_output="<think>r</think>", truncated=True))
+    assert out == " "
+    assert out.original_output == "<think>r</think>"
+    assert out.truncated
+
+
+def test_complete_metrics_cache_is_still_checked_against_the_answers(tmp_path, mocker):
+    from lmbench.evaluation import generations_frame
+    from lmbench.models.data_models import LLMOutput
+
+    dataset = _stamped_dataset(tmp_path, mocker)
+    answers = [LLMOutput("target0"), LLMOutput("target1"), LLMOutput("new answer")]
+    cached = pd.DataFrame({"target": ["target0", "target1", "target2"], "output": ["target0", "target1", "old answer"]})
+    with patch("lmbench.evaluation.OUTPUT_FOLDER", str(tmp_path)), patch("lmbench.evaluation.mlflow"):
+        generations_frame(answers).to_parquet(tmp_path / "generations.parquet")
+        cached.to_csv(tmp_path / "output.csv", index=False)
+        (tmp_path / "metrics.json").write_text(json.dumps({"ExactMatch:match:mean": 1.0}))
+        with pytest.raises(AssertionError, match="does not match current output values"):
+            EvaluationRunner(llm=_mock_llm(), dataset=dataset).run([Match], skip_generation=True)
+
+        cached.assign(output=["target0", "target1", "new answer"]).to_csv(tmp_path / "output.csv", index=False)
+        EvaluationRunner(llm=_mock_llm(), dataset=dataset).run([Match], skip_generation=True)
+        assert json.loads((tmp_path / "metrics.json").read_text()) == {"ExactMatch:match:mean": 1.0}
+
+
+def test_cached_output_csv_with_other_row_count_is_rejected(tmp_path, mocker):
+    from lmbench.evaluation import generations_frame
+    from lmbench.models.data_models import LLMOutput
+
+    dataset = _stamped_dataset(tmp_path, mocker)
+    with patch("lmbench.evaluation.OUTPUT_FOLDER", str(tmp_path)), patch("lmbench.evaluation.mlflow"):
+        generations_frame([LLMOutput("a"), LLMOutput("b"), LLMOutput("c")]).to_parquet(tmp_path / "generations.parquet")
+        pd.DataFrame({"target": ["target0"], "output": ["a"]}).to_csv(tmp_path / "output.csv", index=False)
+        with pytest.raises(AssertionError, match="has 1 rows, the current run 3"):
+            EvaluationRunner(llm=_mock_llm(), dataset=dataset).run([Match], skip_generation=True)

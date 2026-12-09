@@ -120,3 +120,79 @@ def test_content_filter_rejection_skips_the_tenacity_retry(mocker: MockerFixture
     with pytest.raises(ContentFilterException):
         llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")])
     assert mock_create.call_count == 1
+
+
+def _completion(content, finish_reason="stop", completion_tokens=7, reasoning_content=None):
+    from openai.types.chat import ChatCompletion
+
+    message = {"role": "assistant", "content": content}
+    if reasoning_content is not None:
+        message["reasoning_content"] = reasoning_content
+    return ChatCompletion.model_validate(
+        {
+            "id": "x",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "m",
+            "choices": [{"index": 0, "finish_reason": finish_reason, "message": message}],
+            "usage": {
+                "prompt_tokens": 3,
+                "completion_tokens": completion_tokens,
+                "total_tokens": 3 + completion_tokens,
+            },
+        }
+    )
+
+
+def test_openai_reports_truncation_and_tokens(mocker: MockerFixture):
+    os.environ["API_KEY"] = "test_api_key"
+    llm = OpenAILLM.from_arg_string(model="m", arg_string="base_url=test,api_key=API_KEY,num_predict=100")
+    mock_create = mocker.patch.object(llm.openai_client.chat.completions, "create")
+    mock_create.return_value = _completion("cut", finish_reason="length", completion_tokens=100)
+
+    result = llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")])
+    assert result == "cut"
+    assert result.finish_reason == "length"
+    assert result.truncated
+    assert result.num_predict == 100
+    assert result.completion_tokens == 100
+    assert llm.finish_reasons == {"length": 1}
+
+
+def test_openai_finished_answer_is_not_truncated(mocker: MockerFixture):
+    os.environ["API_KEY"] = "test_api_key"
+    llm = OpenAILLM.from_arg_string(model="m", arg_string="base_url=test,api_key=API_KEY")
+    mock_create = mocker.patch.object(llm.openai_client.chat.completions, "create")
+    mock_create.return_value = _completion("done")
+
+    result = llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")])
+    assert result.finish_reason == "stop"
+    assert not result.truncated
+
+
+def test_openai_per_call_budget_overrides_num_predict(mocker: MockerFixture):
+    os.environ["API_KEY"] = "test_api_key"
+    llm = OpenAILLM.from_arg_string(model="m", arg_string="base_url=test,api_key=API_KEY,num_predict=100")
+    mock_create = mocker.patch.object(llm.openai_client.chat.completions, "create")
+    mock_create.return_value = _completion("done")
+
+    result = llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")], num_predict=500)
+    assert mock_create.call_args.kwargs["max_completion_tokens"] == 500
+    assert result.num_predict == 500
+
+
+def test_openai_missing_content_keeps_reasoning(mocker: MockerFixture):
+    os.environ["API_KEY"] = "test_api_key"
+    for cls, args in [
+        (OpenAILLM, "base_url=test,api_key=API_KEY"),
+        (AzureOpenAILLM, "azure_endpoint=test,api_version=test,api_key=API_KEY"),
+    ]:
+        llm = cls.from_arg_string(model="m", arg_string=args)
+        mock_create = mocker.patch.object(llm.openai_client.chat.completions, "create")
+        mock_create.return_value = _completion(None, finish_reason="length", reasoning_content="still thinking")
+
+        result = llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")])
+        assert result == ""
+        assert result.reasoning_output == "still thinking"
+        assert result.original_output == "<think>still thinking</think>"
+        assert result.truncated

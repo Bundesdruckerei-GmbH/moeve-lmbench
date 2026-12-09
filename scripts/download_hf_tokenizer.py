@@ -7,6 +7,8 @@ error, this script applies an in-place fix and retries. Currently handled:
 - `extra_special_tokens` as a list -> dict (list members like `<|video|>` become
   `{"<name>_token": "<|<name>|>"}`). Required for some Gemma-family tokenizers under
   transformers < 5.
+- `tokenizer_class: TokenizersBackend` (transformers 5) -> `PreTrainedTokenizerFast`.
+  Required for some Mistral-family tokenizers under transformers < 5.
 
 Usage:
     uv run python scripts/download_hf_tokenizer.py google/gemma-3-27b-it
@@ -70,6 +72,21 @@ def patch_extra_special_tokens(config_path: Path) -> bool:
     return True
 
 
+def patch_tokenizers_backend(config_path: Path) -> bool:
+    """Replace the transformers 5 `TokenizersBackend` class with `PreTrainedTokenizerFast`.
+
+    Returns True if the file was modified, False otherwise.
+    """
+    if not config_path.exists():
+        return False
+    cfg = json.loads(config_path.read_text())
+    if cfg.get("tokenizer_class") != "TokenizersBackend":
+        return False
+    cfg["tokenizer_class"] = "PreTrainedTokenizerFast"
+    config_path.write_text(json.dumps(cfg, indent=2))
+    return True
+
+
 def try_load(path: Path) -> Exception | None:
     """Attempt to load the tokenizer. Returns the caught exception or None on success."""
     try:
@@ -82,6 +99,11 @@ def try_load(path: Path) -> Exception | None:
 def is_extra_special_tokens_list_error(err: Exception) -> bool:
     """Identify the `extra_special_tokens` list-vs-dict failure from transformers."""
     return isinstance(err, AttributeError) and "'list' object has no attribute 'keys'" in str(err)
+
+
+def is_tokenizers_backend_error(err: Exception) -> bool:
+    """Identify the missing `TokenizersBackend` class failure from transformers < 5."""
+    return isinstance(err, ValueError) and "TokenizersBackend does not exist" in str(err)
 
 
 def main() -> int:
@@ -114,6 +136,14 @@ def main() -> int:
     if is_extra_special_tokens_list_error(err):
         print("Detected `extra_special_tokens` list-vs-dict incompatibility; patching...")
         if patch_extra_special_tokens(dest / "tokenizer_config.json"):
+            err = try_load(dest)
+            if err is None:
+                print(f"OK: patched tokenizer loads from {dest}")
+                return 0
+
+    if is_tokenizers_backend_error(err):
+        print("Detected transformers 5 `TokenizersBackend` class; patching...")
+        if patch_tokenizers_backend(dest / "tokenizer_config.json"):
             err = try_load(dest)
             if err is None:
                 print(f"OK: patched tokenizer loads from {dest}")

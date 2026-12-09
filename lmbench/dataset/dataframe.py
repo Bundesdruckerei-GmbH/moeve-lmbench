@@ -61,6 +61,78 @@ def dataframe_from_file(dataset_file: Path) -> pd.DataFrame:
             raise ValueError("Unsupported dataset format.")
 
 
+class TableDataset(Dataset):
+    """Base for datasets whose rows are the rows of one table (a pandas dataframe loaded from a file).
+
+    Holds the row-level accessors every table-based dataset shares: length, the stamped item ids, the optional
+    `generation_index` column, target values and plain columns. Subclasses load the table and decide how a row becomes
+    model input.
+    """
+
+    dataset: pd.DataFrame
+    allow_missing_targets: bool = False
+    """If True, empty target cells (None, NaN) become "" silently; otherwise each one is logged as an error."""
+
+    @property
+    def target_column(self) -> str:
+        """The column holding the target values."""
+        raise NotImplementedError
+
+    @override
+    def __len__(self) -> int:
+        return len(self.dataset)
+
+    @override
+    def item_ids(self, limit: int | None = None) -> list[str]:
+        if ITEM_ID_COLUMN not in self.dataset.columns:
+            raise MissingItemIdError(
+                f"Dataset '{self.name}' has no '{ITEM_ID_COLUMN}' column. "
+                "Add one with a stable, unique id per row (see 'Adding your own dataset' in the README)."
+            )
+        ids = self.dataset[ITEM_ID_COLUMN].astype(str).to_list()
+        if limit is not None and limit > 0 and limit < len(ids):
+            return ids[:limit]
+        return ids
+
+    @override
+    def generation_indices(self, limit: int | None = None) -> list[int | None]:
+        """Return the optional `generation_index` column: which repeat of its item each row is.
+
+        A dataset can repeat single rows (same prompt, same `item_id`) to sample them several times; the copies carry
+        `generation_index` 1, 2, ... and are cached per sample. An empty cell, or no column at all, means the row is
+        answered once (None), as for every row of a dataset without the column.
+        """
+        if GENERATION_INDEX_COLUMN not in self.dataset.columns:
+            return super().generation_indices(limit)
+        indices: list[int | None] = [None if pd.isna(v) else int(v) for v in self.dataset[GENERATION_INDEX_COLUMN]]
+        if limit is not None and limit > 0 and limit < len(indices):
+            return indices[:limit]
+        return indices
+
+    @override
+    def target_values(self, limit: int | None = None) -> list[str]:
+        raw = self.dataset[self.target_column].to_list()
+        cleaned: list[str] = []
+        for i, v in enumerate(raw):
+            if self.allow_missing_targets and (v is None or (not isinstance(v, str) and bool(pd.isna(v)))):
+                cleaned.append("")
+            elif v is None:
+                logger.error(f"Target value is None! (Index: {i})")
+                cleaned.append("")
+            elif not isinstance(v, str):
+                logger.error(f"Wrong type of target value! (Index: {i}, Value: {v!r}, Type: {type(v)})")
+                cleaned.append(str(v))
+            else:
+                cleaned.append(v)
+        if limit is not None and limit > 0 and limit < len(cleaned):
+            return cleaned[:limit]
+        return cleaned
+
+    def get_column(self, name: str) -> list:
+        """Return the specified dataset column as a list."""
+        return self.dataset[name].tolist()
+
+
 class DataframeDatasetConfig(BaseModel):
     """The configuration for a dataframe-based dataset.
 
@@ -80,7 +152,7 @@ class DataframeDatasetConfig(BaseModel):
     question_column: str | None = None
 
 
-class DataframeDataset(Dataset):
+class DataframeDataset(TableDataset):
     """A dataset that uses a pandas dataframe to represent the data."""
 
     dataset: pd.DataFrame
@@ -109,6 +181,11 @@ class DataframeDataset(Dataset):
     @override
     def type() -> str:
         return "dataframe"
+
+    @property
+    @override
+    def target_column(self) -> str:
+        return self.config.target_column
 
     def _shrink_columns(self) -> list[str]:
         sc = self.config.shrink_column
@@ -194,55 +271,3 @@ class DataframeDataset(Dataset):
         messages.append(LLMMessage(role=LLMRole.USER, content=user_message))
 
         return messages
-
-    @override
-    def __len__(self) -> int:
-        return len(self.dataset)
-
-    @override
-    def item_ids(self, limit: int | None = None) -> list[str]:
-        if ITEM_ID_COLUMN not in self.dataset.columns:
-            raise MissingItemIdError(
-                f"Dataset '{self.name}' has no '{ITEM_ID_COLUMN}' column. "
-                "Add one with a stable, unique id per row (see 'Adding your own dataset' in the README)."
-            )
-        ids = self.dataset[ITEM_ID_COLUMN].astype(str).to_list()
-        if limit is not None and limit > 0 and limit < len(ids):
-            return ids[:limit]
-        return ids
-
-    @override
-    def generation_indices(self, limit: int | None = None) -> list[int | None]:
-        """Return the optional `generation_index` column: which repeat of its item each row is.
-
-        A dataset can repeat single rows (same prompt, same `item_id`) to sample them several times; the copies carry
-        `generation_index` 1, 2, ... and are cached per sample. An empty cell, or no column at all, means the row is
-        answered once (None), as for every row of a dataset without the column.
-        """
-        if GENERATION_INDEX_COLUMN not in self.dataset.columns:
-            return super().generation_indices(limit)
-        indices: list[int | None] = [None if pd.isna(v) else int(v) for v in self.dataset[GENERATION_INDEX_COLUMN]]
-        if limit is not None and limit > 0 and limit < len(indices):
-            return indices[:limit]
-        return indices
-
-    @override
-    def target_values(self, limit: int | None = None) -> list[str]:
-        raw = self.dataset[self.config.target_column].to_list()
-        cleaned: list[str] = []
-        for i, v in enumerate(raw):
-            if v is None:
-                logger.error(f"Target value is None! (Index: {i})")
-                cleaned.append("")
-            elif not isinstance(v, str):
-                logger.error(f"Wrong type of target value! (Index: {i}, Value: {v!r}, Type: {type(v)})")
-                cleaned.append(str(v))
-            else:
-                cleaned.append(v)
-        if limit is not None and limit > 0 and limit < len(cleaned):
-            return cleaned[:limit]
-        return cleaned
-
-    def get_column(self, name: str) -> list:
-        """Return the specified dataset column as a list."""
-        return self.dataset[name].tolist()

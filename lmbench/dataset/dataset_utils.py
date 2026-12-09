@@ -19,8 +19,9 @@ from omegaconf import OmegaConf
 from lmbench.config.config import DATASET_FOLDER
 from lmbench.dataset.abstract import Dataset, DatasetConfig
 from lmbench.dataset.dataframe import DataframeDataset
+from lmbench.dataset.messages import MessagesDataset
 
-DATASET_LIST: list[type[Dataset]] = [DataframeDataset]
+DATASET_LIST: list[type[Dataset]] = [DataframeDataset, MessagesDataset]
 DATASET_MAP = {d.type(): d for d in DATASET_LIST}
 
 logger = logging.getLogger(__name__)
