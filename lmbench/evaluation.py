@@ -11,14 +11,19 @@ from tqdm import tqdm
 
 from lmbench.config.config import OUTPUT_FOLDER
 from lmbench.dataset.abstract import Dataset
-from lmbench.dataset.dataframe import DataframeDataset
+from lmbench.dataset.dataframe import TableDataset
 from lmbench.emissions import EmissionTracker
 from lmbench.metrics import metrics_by_task
 from lmbench.metrics.abstract import DatasetAwareMetric, LLMAwareMetric, Metric
 from lmbench.metrics.aggregate import aggregate
 from lmbench.models.abstract import LLM
-from lmbench.models.data_models import LLMOutput
-from lmbench.models.exceptions import CONTENT_FILTERED_OUTPUT, ContentFilterException, ContextSizeException
+from lmbench.models.data_models import LLMMessage, LLMOutput
+from lmbench.models.exceptions import (
+    CONTENT_FILTERED_OUTPUT,
+    CONTEXT_EXCEEDED_OUTPUT,
+    ContentFilterException,
+    ContextSizeException,
+)
 from lmbench.per_item import (
     ARTIFACT_FILENAME,
     PerItemScores,
@@ -35,6 +40,55 @@ logger = logging.getLogger(__name__)
 
 RUN_ARTIFACTS = ["output.csv", "metrics.json", "selected_indices.json"]
 """Existing output files logged to MLflow alongside the per-item artifact."""
+
+
+GENERATION_INFO_COLUMNS = ["finish_reason", "truncated", "num_predict", "completion_tokens"]
+
+"""Columns next to the raw output in generations.parquet; files written before they existed have none."""
+
+
+def non_empty(output: LLMOutput | str) -> LLMOutput | str:
+    """Replace an empty answer with a space, keeping reasoning and generation info."""
+    if output != "":
+        return output
+    if isinstance(output, LLMOutput):
+        return LLMOutput(
+            " ", reasoning_output=output.reasoning_output, original_output=output.original_output or " "
+        ).with_generation_info(output)
+    return " "
+
+
+def generations_frame(result: list[LLMOutput | str]) -> pd.DataFrame:
+    """The raw outputs (first column) and their generation info, as written to generations.parquet."""
+    outputs = [r if isinstance(r, LLMOutput) else LLMOutput(r) for r in result]
+    return pd.DataFrame(
+        {
+            "original_output": [r.original_output for r in outputs],
+            "finish_reason": pd.array([r.finish_reason for r in outputs], dtype="string"),
+            "truncated": [r.truncated for r in outputs],
+            "num_predict": pd.array([r.num_predict for r in outputs], dtype="Int64"),
+            "completion_tokens": pd.array([r.completion_tokens for r in outputs], dtype="Int64"),
+        }
+    )
+
+
+def outputs_from_generations(generations: pd.DataFrame) -> list[LLMOutput | str]:
+    """Rebuild the outputs from generations.parquet, with generation info where the file has it."""
+    outputs: list[LLMOutput | str] = []
+    has_info = all(column in generations.columns for column in GENERATION_INFO_COLUMNS)
+    for position, raw in enumerate(generations.iloc[:, 0].to_list()):
+        parsed = LLMOutput.from_string(raw)
+        if not has_info:
+            outputs.append(non_empty(parsed))
+            continue
+        output = parsed if isinstance(parsed, LLMOutput) else LLMOutput(parsed)
+        row = generations.iloc[position]
+        output.finish_reason = None if pd.isna(row["finish_reason"]) else str(row["finish_reason"])
+        output.truncated = bool(row["truncated"])
+        output.num_predict = None if pd.isna(row["num_predict"]) else int(row["num_predict"])
+        output.completion_tokens = None if pd.isna(row["completion_tokens"]) else int(row["completion_tokens"])
+        outputs.append(non_empty(output))
+    return outputs
 
 
 class EvaluationRunner:
@@ -110,20 +164,22 @@ class EvaluationRunner:
             tracker = EmissionTracker(experiment_name=f"{self.llm.model}-{self.dataset.name}")
             result = self._compute_generations(selected_indices, num_threads, use_cache)
             tracker.stop(self.llm.cache_hit_counter, len(selected_indices))
+            if self.llm.finish_reasons:
+                logger.info("Finish reasons of generated answers: %s", dict(self.llm.finish_reasons))
             full_result = [r.original_output if isinstance(r, LLMOutput) else r for r in result]
-            pd.DataFrame(full_result).to_parquet(os.path.join(OUTPUT_FOLDER, "generations.parquet"))
+            generations_frame(result).to_parquet(os.path.join(OUTPUT_FOLDER, "generations.parquet"))
             with open(indices_path, "w") as fh:
                 json.dump(selected_indices, fh)
-            if isinstance(self.dataset, DataframeDataset):
+            if isinstance(self.dataset, TableDataset):
                 result_dataset = self.dataset.dataset.iloc[selected_indices].copy()
                 result_dataset["model_output"] = result
                 result_dataset["reasoning_output"] = [
-                    r.reasoning_output if isinstance(r, LLMOutput) else "" for r in result
+                    (r.reasoning_output or "") if isinstance(r, LLMOutput) else "" for r in result
                 ]
                 result_dataset["original_output"] = full_result
                 result_dataset.to_parquet(os.path.join(OUTPUT_FOLDER, "result_dataset.parquet"))
         else:
-            all_results = pd.read_parquet(os.path.join(OUTPUT_FOLDER, "generations.parquet")).iloc[:, 0].to_list()
+            generations = pd.read_parquet(os.path.join(OUTPUT_FOLDER, "generations.parquet"))
             if os.path.exists(indices_path):
                 with open(indices_path) as fh:
                     stored_indices: list[int] = json.load(fh)
@@ -141,15 +197,15 @@ class EvaluationRunner:
                     "(legacy runs predating per-item scoring)."
                 )
 
-            if len(all_results) != len(selected_indices):
+            if len(generations) != len(selected_indices):
                 logger.error(
                     "Cached generations count (%d) does not match selected rows (%d).",
-                    len(all_results),
+                    len(generations),
                     len(selected_indices),
                 )
                 raise AssertionError("Cached generations count does not match requested rows.")
 
-            result = [LLMOutput.from_string(r) for r in all_results]
+            result = outputs_from_generations(generations)
 
         if not skip_metrics:
             self._compute_metrics(metrics, result, use_metrics_cache, selected_indices)
@@ -173,10 +229,7 @@ class EvaluationRunner:
         if use_metrics_cache:
             metrics_data = self._load_or_create_metrics(metrics_path)
 
-            # decide if we will compute at least one new metric -> then validate that rows in output_df match current
-            # values
-            needs_validation = any(not self._metric_exists(metrics_data, metric_cls.name) for metric_cls in metrics)
-            output_df = self._load_or_create_output_df(output_path, target_values, result, validate=needs_validation)
+            output_df = self._load_or_create_output_df(output_path, target_values, result)
         else:
             metrics_data = {}
             output_df = pd.DataFrame({"target": target_values, "output": result})
@@ -299,25 +352,35 @@ class EvaluationRunner:
         # plain message key.
         generations = self.dataset.generation_indices()
 
-        def call(llm_input, dataset_idx: int):
-            # Repeated samples send the same messages; the suffix keeps their cached answers apart.
+        def call(llm_input: list[LLMMessage], dataset_idx: int, budget: int) -> LLMOutput | str:
+            # str only for CONTENT_FILTERED_OUTPUT. Repeated samples send the same messages; the suffix keeps their
+            # cached answers apart.
             generation = generations[dataset_idx] if generations is not None else None
             suffix = f"g={generation}" if generation else None
             try:
                 if use_cache:
-                    return self.llm.cached_invoke(llm_input, cache_key_suffix=suffix)
-                return self.llm.invoke(llm_input)
+                    return self.llm.cached_invoke(llm_input, cache_key_suffix=suffix, num_predict=budget)
+                return self.llm.invoke(llm_input, num_predict=budget)
             except ContentFilterException as e:
                 logger.warning(f"Content filter rejected row {dataset_idx}: {e}")
                 return CONTENT_FILTERED_OUTPUT
 
-        def process_index(dataset_idx: int):
+        def process_index(dataset_idx: int) -> LLMOutput | str:
+            # str only for the CONTENT_FILTERED_OUTPUT and CONTEXT_EXCEEDED_OUTPUT markers.
             num_cols = max(1, self.dataset.num_shrinkable)
             factors: list[float] = [1.0] * num_cols
             active = 0
 
             llm_input = self.dataset.llm_input_at_index(dataset_idx)
             token_factor = self.llm.check_tokens(llm_input)
+            if token_factor > 1.0 and self.dataset.num_shrinkable == 0:
+                # Nothing can be shortened, so shrinking would only repeat the same check; sending the prompt would let
+                # the provider cut it silently. Record the row as not fitting instead.
+                logger.warning(
+                    f"Row {dataset_idx} needs {token_factor:.2f} times the context left for the prompt and the dataset "
+                    f"cannot shorten it; recorded as {CONTEXT_EXCEEDED_OUTPUT}"
+                )
+                return CONTEXT_EXCEEDED_OUTPUT
             while token_factor > 1.0 and active < num_cols:
                 new_factor = factors[active] / token_factor
                 if new_factor < SHRINK_EPSILON:
@@ -329,9 +392,21 @@ class EvaluationRunner:
                 llm_input = self.dataset.llm_input_at_index(dataset_idx, shrink_factor=factors)
                 token_factor = self.llm.check_tokens(llm_input)
 
+            base = self.llm.base_num_predict
+            budget = self.llm.output_budget(llm_input)
             try:
-                llm_output = call(llm_input, dataset_idx)
+                llm_output = call(llm_input, dataset_idx, budget)
             except ContextSizeException as e:
+                if budget > base:
+                    raise RuntimeError(
+                        f"Row {dataset_idx}: the backend rejected output budget {budget} (base_num_predict {base}): "
+                        f"{e}. Check ctx_size against the server's context window and the provider's output limit."
+                    ) from e
+                if self.dataset.num_shrinkable == 0:
+                    logger.warning(
+                        f"Row {dataset_idx} exceeded the model's context: {e}; recorded as {CONTEXT_EXCEEDED_OUTPUT}"
+                    )
+                    return CONTEXT_EXCEEDED_OUTPUT
                 target_idx = min(active, num_cols - 1)
                 factors[target_idx] *= e.shrink_factor
                 LAST_CHANCE_SHRINKAGE = 0.01  # As this is our "last chance", let's reduce size by 1 % point more ;)
@@ -339,14 +414,10 @@ class EvaluationRunner:
                     factors[target_idx] -= LAST_CHANCE_SHRINKAGE
                 logger.info(f"Context Size Exceeded! Shrinking with factors {[f'{f:.5f}' for f in factors]}")
                 llm_input = self.dataset.llm_input_at_index(dataset_idx, shrink_factor=factors)
-                llm_output = call(llm_input, dataset_idx)
+                llm_output = call(llm_input, dataset_idx, base)
 
-            # Check for empty strings or None and replace them with a space
             # Some metrics expect a non-empty output
-            if llm_output is None or llm_output == "":
-                llm_output = " "
-
-            return llm_output
+            return non_empty(llm_output)
 
         if num_threads > 1:
             logger.info(f"Running with {num_threads} threads.")
@@ -423,35 +494,42 @@ class EvaluationRunner:
                 mlflow.log_metric(metric_key, metric_value)
 
     @staticmethod
-    def _load_or_create_output_df(output_path, target_values, result, validate: bool = False):
+    def _load_or_create_output_df(output_path, target_values, result):
+        """Load the cached output.csv, which must match the current targets and answers row by row; cached metric
+        values are only valid for the answers they were computed on.
+        """
         if os.path.exists(output_path):
             output_df = pd.read_csv(output_path)
             # TODO: align on item_id rather than comparing target/output positionally, which is all
             # position allowed before ids existed. Content freshness then needs a file-level check
             # (dataset_version, model identity), and an id join could reuse the overlapping subset
             # instead of failing the whole run.
-            if validate:
-                for i in range(len(target_values)):
-                    expected = str(target_values[i])
-                    actual = str(output_df["target"].iat[i])
-                    if expected != actual:
-                        logger.error(f"Target mismatch at index {i}: expected {expected!r}, got {actual!r}")
+            if len(output_df) != len(result):
+                raise AssertionError(
+                    f"Cached {output_path} has {len(output_df)} rows, the current run {len(result)}. "
+                    "Delete the output folder or use --no-metrics-cache to recompute."
+                )
+            for i in range(len(target_values)):
+                expected = str(target_values[i])
+                actual = str(output_df["target"].iat[i])
+                if expected != actual:
+                    logger.error(f"Target mismatch at index {i}: expected {expected!r}, got {actual!r}")
+                    raise AssertionError(
+                        f"Cached {output_path} does not match current target values. "
+                        "Delete the output folder or use --no-metrics-cache to recompute."
+                    )
+            for i in range(len(result)):
+                raw = output_df["output"].iat[i]
+                missing = bool(output_df["output"].isna().iat[i])
+                expected = str(result[i]).rstrip("\x00")
+                if not (missing and result[i] == "N/A"):
+                    actual = str(raw).rstrip("\x00") if not missing else ""
+                    if actual != expected:
+                        logger.error(f"Output mismatch at index {i}: expected {expected!r}, got {raw!r}")
                         raise AssertionError(
-                            f"Cached {output_path} does not match current target values. "
+                            f"Cached {output_path} does not match current output values. "
                             "Delete the output folder or use --no-metrics-cache to recompute."
                         )
-                for i in range(len(result)):
-                    raw = output_df["output"].iat[i]
-                    missing = bool(output_df["output"].isna().iat[i])
-                    expected = str(result[i]).rstrip("\x00")
-                    if not (missing and result[i] == "N/A"):
-                        actual = str(raw).rstrip("\x00") if not missing else ""
-                        if actual != expected:
-                            logger.error(f"Output mismatch at index {i}: expected {expected!r}, got {raw!r}")
-                            raise AssertionError(
-                                f"Cached {output_path} does not match current output values. "
-                                "Delete the output folder or use --no-metrics-cache to recompute."
-                            )
         else:
             output_df = pd.DataFrame({"target": target_values, "output": result})
 

@@ -22,9 +22,11 @@ class OpenAITokenizer(Tokenizer):
         super().__init__(llm)
 
         # tiktoken's prefix map only matches "gpt-5-", so the gpt-5.x family
-        # (gpt-5.1, gpt-5.4-nano, ...) is unmapped. They all use o200k_base.
+        # (gpt-5.1, gpt-5.4-nano, ...) is unmapped, and gpt-6 is not mapped at all
+        # (as of tiktoken 0.14.0). They all use o200k_base; for gpt-6-luna this was
+        # checked against the prompt_tokens reported by the Azure API.
         # https://github.com/openai/tiktoken/issues/464
-        if self.llm.model.startswith("gpt-5"):
+        if self.llm.model.startswith(("gpt-5", "gpt-6")):
             self.tokenizer = tiktoken.get_encoding("o200k_base")
             return
 

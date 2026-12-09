@@ -139,3 +139,33 @@ def test_anthropic_refusal_names_the_policy_category(mocker: MockerFixture):
 
     with pytest.raises(ContentFilterException, match=r"refused \(category=cyber\)"):
         llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")])
+
+
+def test_anthropic_reports_max_tokens_as_truncated(mocker: MockerFixture):
+    os.environ["API_KEY"] = "test_api_key"
+    llm = AnthropicLLM.from_arg_string(model="claude-opus-4-7", arg_string="api_key=API_KEY")
+    mock_create = mocker.patch.object(llm.anthropic_client.messages, "create")
+    response = _mock_text_response("cut")
+    response.stop_reason = "max_tokens"
+    response.usage = MagicMock(output_tokens=64)
+    mock_create.return_value = response
+
+    result = llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")], num_predict=64)
+    assert mock_create.call_args.kwargs["max_tokens"] == 64
+    assert result.truncated
+    assert result.finish_reason == "max_tokens"
+    assert result.num_predict == 64
+    assert result.completion_tokens == 64
+
+
+def test_anthropic_end_turn_is_not_truncated(mocker: MockerFixture):
+    os.environ["API_KEY"] = "test_api_key"
+    llm = AnthropicLLM.from_arg_string(model="claude-opus-4-7", arg_string="api_key=API_KEY")
+    mock_create = mocker.patch.object(llm.anthropic_client.messages, "create")
+    response = _mock_text_response("done")
+    response.stop_reason = "end_turn"
+    mock_create.return_value = response
+
+    result = llm.invoke([LLMMessage(role=LLMRole.USER, content="Hello")])
+    assert not result.truncated
+    assert result.num_predict == llm.num_predict

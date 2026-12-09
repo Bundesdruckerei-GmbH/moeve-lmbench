@@ -41,12 +41,29 @@ class LLMOutput(str):
         reasoning_output (str | None): The reasoning output of the LLM.
         original_output (str): The original output of the LLM. This is the output before any reasoning content is
            extracted or removed.
+        finish_reason (str | None): Why generation stopped, as reported by the provider. None if unknown.
+        truncated (bool): True if generation stopped because the output budget was used up.
+        num_predict (int | None): The output budget the answer was generated with.
+        completion_tokens (int | None): Generated tokens incl. reasoning, as reported by the provider.
     """
 
     reasoning_output: str | None
     original_output: str
+    finish_reason: str | None
+    truncated: bool
+    num_predict: int | None
+    completion_tokens: int | None
 
-    def __new__(cls, result: str, reasoning_output: str | None = None, original_output: str | None = None):
+    def __new__(
+        cls,
+        result: str,
+        reasoning_output: str | None = None,
+        original_output: str | None = None,
+        finish_reason: str | None = None,
+        truncated: bool = False,
+        num_predict: int | None = None,
+        completion_tokens: int | None = None,
+    ):
         """Create a new LLMOutput instance."""
         obj = super().__new__(cls, result)
         obj.reasoning_output = reasoning_output
@@ -54,7 +71,19 @@ class LLMOutput(str):
             obj.original_output = original_output
         else:
             obj.original_output = result
+        obj.finish_reason = finish_reason
+        obj.truncated = truncated
+        obj.num_predict = num_predict
+        obj.completion_tokens = completion_tokens
         return obj
+
+    def with_generation_info(self, source: "LLMOutput") -> typing.Self:
+        """Copy finish reason, truncation, budget and token count from another output onto this one."""
+        self.finish_reason = source.finish_reason
+        self.truncated = source.truncated
+        self.num_predict = source.num_predict
+        self.completion_tokens = source.completion_tokens
+        return self
 
     @classmethod
     def from_string(

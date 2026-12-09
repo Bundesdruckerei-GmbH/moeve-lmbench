@@ -57,7 +57,7 @@ class AnthropicLLM(LLM):
         return "anthropic"
 
     @override
-    def _invoke(self, messages: list[LLMMessage]) -> str:
+    def _invoke(self, messages: list[LLMMessage], num_predict: int) -> LLMOutput:
         system_parts: list[str] = []
         conv_messages: list[MessageParam] = []
         for m in messages:
@@ -70,7 +70,7 @@ class AnthropicLLM(LLM):
 
         create_kwargs: dict[str, Any] = {
             "model": self.model,
-            "max_tokens": self.num_predict,
+            "max_tokens": num_predict,
             "messages": conv_messages,
             **self._kwargs,
         }
@@ -101,12 +101,19 @@ class AnthropicLLM(LLM):
                 reasoning_parts.append(block.thinking)
 
         text_output = "".join(text_parts)
+        usage = getattr(response, "usage", None)
+        info: dict[str, Any] = {
+            "finish_reason": response.stop_reason,
+            "truncated": response.stop_reason == "max_tokens",
+            "completion_tokens": getattr(usage, "output_tokens", None),
+        }
         if reasoning_parts:
             reasoning = "\n".join(reasoning_parts)
             return LLMOutput(
                 result=text_output,
                 reasoning_output=reasoning,
                 original_output=f"<think>{reasoning}</think>{text_output}",
+                **info,
             )
         if not text_output:
             logger.error(
@@ -115,5 +122,4 @@ class AnthropicLLM(LLM):
                 response.usage,
                 messages,
             )
-            return ""
-        return text_output
+        return LLMOutput(result=text_output, **info)

@@ -33,6 +33,13 @@ class ContextSizeException(Exception):
 CONTENT_FILTERED_OUTPUT = "<<content_filter>>"
 """Stored as the model's answer when the provider's content filter rejected the request or the answer."""
 
+CONTEXT_EXCEEDED_OUTPUT = "<<context_exceeded>>"
+"""Stored as the model's answer when the prompt does not fit into the model's context and the dataset cannot shorten it.
+
+The model is not called: sending the prompt anyway would let the provider or Ollama cut it silently (from the front,
+possibly the system prompt), so the answer would belong to a different prompt. Metrics can leave such rows unscored.
+"""
+
 CONTENT_FILTER_MARKERS = ("content_filter", "content management policy", "ResponsibleAIPolicyViolation", "cyber_policy")
 """Substrings of a provider error that mark a content-filter rejection rather than a malformed request."""
 

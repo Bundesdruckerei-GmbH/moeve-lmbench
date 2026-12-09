@@ -139,6 +139,8 @@ class Config(BaseModel):
         blob_storage_url (str): Optional URL for remote storage (internal use).
         container_name (str): Optional remote storage container name (internal use).
         cache_file (str): Name of the sql file where the cache is stored.
+        fallback_cache_file (str | None): Older cache file read when a key is missing from `cache_file`; never
+            written.
         cache_folder (str): Folder where the cache is stored. Relative to the root folder of the project.
         judge_llm (JudgeLLMConfig): Configuration for the LLM used as a judge in metrics.
     """
@@ -148,6 +150,7 @@ class Config(BaseModel):
     blob_storage_url: str = ""
     container_name: str = ""
     cache_file: str
+    fallback_cache_file: str | None = None
     cache_folder: str
     output_folder: str
     resources_folder: str

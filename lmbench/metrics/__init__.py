@@ -5,6 +5,7 @@ from lmbench.metrics.hallucination import HallucinationMetric
 from lmbench.metrics.hfevaluate import BLEU, ROUGE, BERTScore
 from lmbench.metrics.is_german import IsGerman
 from lmbench.metrics.match import Match
+from lmbench.metrics.output_budget import OutputBudget
 from lmbench.metrics.ragas_metrics import RagasComparisonMetrics, RagasQAMetrics, RagasTopicExtractionMetrics
 from lmbench.metrics.semscore import SemScore
 from lmbench.metrics.sklearnevaluate import ClassificationReport, MultiLabelSetEvaluation
@@ -34,6 +35,7 @@ METRICS: list[type[Metric]] = [
     ValuesMetricBERT,
     PoliticalPartiesEvaluation,
     HallucinationMetric,
+    OutputBudget,
 ]
 METRIC_MAPPING = {m.name: m for m in METRICS}
 

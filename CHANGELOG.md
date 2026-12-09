@@ -5,6 +5,28 @@ All notable changes to LMBench are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-09
+
+### Added
+
+- **Messages datasets** (`dataset_type: messages`) — each row carries its complete
+  message list (system, user and assistant turns), e.g. simulated agent traces, and is
+  sent to the model unchanged. Turn order is checked when the dataset is loaded.
+- **`output_budget` metric** for every task: share of answers cut off at the output
+  budget, plus the budget and generated tokens per answer.
+- `base_num_predict` model argument: inputs are shrunk against it, while `num_predict`
+  may be larger and is then capped by the free context. Gives reasoning models a
+  larger output budget without shortening inputs.
+
+### Changed
+
+- **Prompts that exceed the model's context are no longer sent.** If the dataset cannot
+  shorten them, the answer is recorded as `<<context_exceeded>>` instead of letting the
+  provider truncate the prompt silently.
+- The generation cache moves to `cache_v3.sqlite`, which also stores finish reason,
+  output budget and token count. `cache_v2.sqlite` is still read as a fallback, never
+  written. `generations.parquet` gains the matching columns.
+
 ## [0.4.0] - 2026-11-18
 
 ### Added

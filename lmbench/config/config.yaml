@@ -1,6 +1,7 @@
 dataset_folder: datasets
 tokenizer_folder: tokenizer
-cache_file: cache_v2.sqlite
+cache_file: cache_v3.sqlite
+fallback_cache_file: cache_v2.sqlite
 cache_folder: cache
 output_folder: output
 resources_folder: resources
